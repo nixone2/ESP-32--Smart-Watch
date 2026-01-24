@@ -1,0 +1,132 @@
+from flask import Flask, request, jsonify
+from flask_cors import CORS  # Add this import
+import numpy as np
+import cv2
+import easyocr
+from gtts import gTTS
+import pygame
+import threading
+import os
+import tempfile
+import time
+
+app = Flask(__name__)
+CORS(app)  # Enable CORS for all routes
+
+# Initialize EasyOCR reader
+reader = easyocr.Reader(['en'])
+
+# Store the latest OCR result
+latest_result = {
+    "text": "",
+    "timestamp": None
+}
+
+try:
+    pygame.mixer.init()
+    print("Pygame mixer initialized successfully")
+except Exception as e:
+    print(f"Error initializing pygame mixer: {e}")
+
+def play_audio(audio_file):
+    """Plays the recognized text as speech using pygame."""
+    try:
+        if not pygame.mixer.get_init():  # Check if mixer is already initialized
+            pygame.mixer.init()  # Initialize the mixer
+        pygame.mixer.music.load(audio_file)
+        pygame.mixer.music.play()
+
+        # Wait for the audio to finish playing
+        while pygame.mixer.music.get_busy():
+            time.sleep(0.1)
+    except Exception as e:
+        print(f"Error playing audio: {e}")
+
+@app.route('/classify', methods=['POST'])
+def classify():
+    global latest_result
+    
+    file_bytes = request.data
+    if not file_bytes:
+        return jsonify({'error': 'No image data received'}), 400
+
+    nparr = np.frombuffer(file_bytes, np.uint8)
+    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    if img is None:
+        return jsonify({'error': 'Failed to decode image'}), 400
+
+    # Flip the image horizontally (to correct mirrored text from front-facing cameras)
+    img = cv2.flip(img, 0)  # 1 means flip horizontally
+
+    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    results = reader.readtext(img_rgb)
+
+    # Extract text
+    text = ' '.join([result[1] for result in results])
+
+    
+
+    # Update the latest result
+    latest_result = {
+        "text": text,
+        "timestamp": time.time()
+    }
+
+    if text:
+        # Create a temporary file for audio
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.mp3') as tmpfile:
+            tts = gTTS(text=text, lang='en')
+            tts.save(tmpfile.name)  # Save to the temporary file
+
+            # Play the audio in a separate thread (non-blocking)
+            threading.Thread(target=play_audio, args=(tmpfile.name,)).start()
+
+    return jsonify({'text': text})
+
+@app.route('/latest_result', methods=['GET'])
+def get_latest_result():
+    return jsonify(latest_result)
+
+# Global variable to track playback state
+is_paused = False
+
+@app.route('/audio/play', methods=['POST'])
+def play_audio_control():
+    """Resume audio playback."""
+    global is_paused
+    if is_paused:
+        pygame.mixer.music.unpause()
+        is_paused = False
+        return jsonify({'status': 'Audio resumed'}), 200
+    return jsonify({'status': 'Audio is already playing'}), 200
+
+@app.route('/audio/pause', methods=['POST'])
+def pause_audio_control():
+    """Pause audio playback."""
+    global is_paused
+    try:
+        if not pygame.mixer.get_init():  # Ensure the mixer is initialized
+            pygame.mixer.init()
+        if pygame.mixer.music.get_busy() and not is_paused:
+            pygame.mixer.music.pause()
+            is_paused = True
+            return jsonify({'status': 'Audio paused'}), 200
+        return jsonify({'status': 'Audio is already paused'}), 200
+    except Exception as e:
+        print(f"Error pausing audio: {e}")
+        return jsonify({'error': 'Failed to pause audio'}), 500
+@app.route('/audio/replay', methods=['POST'])
+def replay_audio():
+    """Replay the last audio."""
+    try:
+        if not pygame.mixer.get_init():  # Ensure the mixer is initialized
+            pygame.mixer.init()
+        if pygame.mixer.music.get_busy():  # Stop the current playback if it's playing
+            pygame.mixer.music.stop()
+        pygame.mixer.music.play()  # Replay the audio
+        return jsonify({'status': 'Audio replayed'}), 200
+    except Exception as e:
+        print(f"Error replaying audio: {e}")
+        return jsonify({'error': 'Failed to replay audio'}), 500
+if __name__ == '__main__':  
+    app.run(host='0.0.0.0', port=8080, debug=True)
